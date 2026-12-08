@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}两页对照 · 风铃工坊{% endblock %}
+{% block content %}
+<section class="panel">
+  <h1>两页对照</h1>
+  <p class="hint">两页可同时各自报不同的管；每页的声部只能锁一根管，锁定与实测互不影响。</p>
+  <div class="two-col">
+  {% for p in pages %}
+    {% set d = overview[p] %}
+    {% set latest = d.latest %}
+    <div class="card">
+      <h2>{{ page_labels[p] }}</h2>
+      <p>管 {{ d.tubes|length }} 根 · 声部 {{ d.voices|length }} 个 · 锁定 {{ d.locks|length }} 个
+        {% if d.base_tube %}· 基准 {{ d.base_tube }}{% endif %}</p>
+      {% if latest %}
+        <div class="banner {{ 'ok' if latest.ok else 'warn' }}">
+          <strong>{{ '建议' if latest.ok else '未能配齐' }}（{{ latest.created }}）：</strong>
+          {{ latest.message }}
+        </div>
+        {% if latest.ok %}
+          <table class="plan compact">
+            <thead><tr><th>声部</th><th>管</th><th>截 mm</th><th>截后 Hz</th><th>偏差</th></tr></thead>
+            <tbody>
+            {% for row in latest.payload.assignments %}
+              <tr>
+                <td>{{ row.position }}</td>
+                <td>{{ row.tube_code }}</td>
+                <td class="cut">{{ row.cut_mm }}</td>
+                <td>{{ '%.2f'|format(row.final_freq) }}</td>
+                <td>{{ '%+.2f'|format(row.delta_hz) }}</td>
+              </tr>
+            {% endfor %}
+            </tbody>
+            <tfoot><tr><td colspan="2">总截量</td><td class="cut">{{ latest.total_cut }}</td><td colspan="2">mm</td></tr></tfoot>
+          </table>
+        {% endif %}
+      {% else %}
+        <p class="hint">本页尚无建议。</p>
+      {% endif %}
+      <p><a href="{{ url_for('main.bench', page=p) }}">进入 {{ page_labels[p] }}</a></p>
+    </div>
+  {% endfor %}
+  </div>
+</section>
+{% endblock %}

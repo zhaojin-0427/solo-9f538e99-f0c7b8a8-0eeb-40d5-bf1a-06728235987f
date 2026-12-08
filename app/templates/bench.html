@@ -1,0 +1,199 @@
+{% extends "base.html" %}
+{% block title %}{{ page_labels[page] }} · 风铃工坊{% endblock %}
+{% block content %}
+<section class="panel">
+  <h1>{{ page_labels[page] }}</h1>
+  <p class="hint">
+    录入至多 8 根管：实测长度（mm）、基频（Hz）、允许再截的毫米数；
+    再填等量声部相对基准管的频率比及容差（Hz）。
+    截后频率 = 实测基频 ×（原长 ÷ 截后长）²，截量取整毫米，各声部都在容差内且总截量最小。
+  </p>
+
+  {% set latest = page_data.latest %}
+  {% if latest %}
+    {% if latest.ok %}
+      <div class="banner ok">
+        <strong>当前建议（{{ latest.created }}）：</strong>{{ latest.message }}
+      </div>
+    {% else %}
+      <div class="banner warn">
+        <strong>未能配齐（{{ latest.created }}）：</strong>{{ latest.message }}<br>
+        <span class="small">实测与锁定保留，<strong>已撤下原截管建议</strong>。</span>
+      </div>
+    {% endif %}
+  {% endif %}
+
+  <form method="post" action="{{ url_for('main.action', page=page) }}" class="entry-form">
+    <h2>管</h2>
+    <table class="entry">
+      <thead>
+        <tr><th>#</th><th>编号</th><th>实测长度 mm</th><th>基频 Hz</th><th>可再截 mm</th></tr>
+      </thead>
+      <tbody>
+      {% for i in range(rows) %}
+        {% set t = form.tubes[i] if i < form.tubes|length else {'code': '', 'length_mm': '', 'freq_hz': '', 'cut_max_mm': ''} %}
+        <tr>
+          <td>{{ i + 1 }}</td>
+          <td><input name="tube_code{{ i }}" value="{{ t.code }}" placeholder="T{{ i + 1 }}" autocomplete="off"></td>
+          <td><input name="tube_len{{ i }}" value="{{ t.length_mm }}" type="number" step="any" min="0"></td>
+          <td><input name="tube_freq{{ i }}" value="{{ t.freq_hz }}" type="number" step="any" min="0"></td>
+          <td><input name="tube_cut{{ i }}" value="{{ t.cut_max_mm }}" type="number" step="1" min="0"></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+
+    <h2>声部（每声部一根管）</h2>
+    <table class="entry">
+      <thead>
+        <tr><th>#</th><th>声部</th><th>频率比（÷基准）</th><th>容差 Hz</th><th>锁定管</th><th>锁定</th></tr>
+      </thead>
+      <tbody>
+      {% for i in range(rows) %}
+        {% set v = form.voices[i] if i < form.voices|length else {'position': '', 'ratio': '', 'tol_hz': '', 'lock_tube': 'none'} %}
+        {% set locked = page_data.locks.get(v.position) %}
+        <tr>
+          <td>{{ i + 1 }}</td>
+          <td><input name="voice_pos{{ i }}" value="{{ v.position }}" placeholder="S{{ i + 1 }}" autocomplete="off"></td>
+          <td><input name="voice_ratio{{ i }}" value="{{ v.ratio }}" type="number" step="any" min="0"></td>
+          <td><input name="voice_tol{{ i }}" value="{{ v.tol_hz }}" type="number" step="any" min="0"></td>
+          <td>
+            {% if locked %}
+              <span class="tag">已锁 {{ locked.tube_code }}（{{ locked.locked_len }} mm / {{ '%.2f'|format(locked.locked_freq) }} Hz）</span>
+              <input type="hidden" name="voice_lock{{ i }}" value="{{ locked.tube_code }}">
+            {% else %}
+              <select name="voice_lock{{ i }}">
+                <option value="none">不锁</option>
+                {% for t in page_data.tubes %}
+                  <option value="{{ t.code }}" {{ 'selected' if v.lock_tube == t.code else '' }}>
+                    {{ t.code }}（{{ t.length_mm }} mm / {{ '%.2f'|format(t.freq_hz) }} Hz）
+                  </option>
+                {% endfor %}
+              </select>
+            {% endif %}
+          </td>
+          <td>
+            {% if locked %}
+              <button type="submit" name="action" value="unlock:{{ i }}" class="small ghost" formnovalidate>解锁</button>
+            {% else %}
+              <button type="submit" name="action" value="lock:{{ i }}" class="small">锁定</button>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+
+    <h2>基准管</h2>
+    <div class="base-row">
+      <label>基准管
+        <select name="base_tube">
+          {% for t in page_data.tubes %}
+            <option value="{{ t.code }}" {{ 'selected' if form.base_tube == t.code else '' }}>
+              {{ t.code }}（{{ t.length_mm }} mm / {{ '%.2f'|format(t.freq_hz) }} Hz）
+            </option>
+          {% endfor %}
+        </select>
+      </label>
+      <span class="hint">基准声部（频率比 1）锁定基准管本身且不截短；换基准管会整表重算。</span>
+    </div>
+
+    <div class="actions">
+      <button type="submit" name="action" value="solve" class="primary">按最新实测与锁定重排</button>
+      <button type="button" id="preview-btn" class="ghost">试算（不保存）</button>
+      <span class="hint">「重排」用最新实测与锁定保存并给建议；「试算」只看结果不落库。
+        锁定按表单里刚填的实测长度与基频认定该管；锁定管不截、不换位。</span>
+    </div>
+    <div id="preview-out" class="banner" hidden></div>
+  </form>
+
+  <form method="post" action="{{ url_for('main.reset_page', page=page) }}"
+        onsubmit="return confirm('清空本页所有实测、声部、锁定与建议？');">
+    <button type="submit" class="danger">清空本页</button>
+  </form>
+</section>
+
+{% if latest and latest.ok and latest.payload.assignments %}
+<section class="panel">
+  <h2>截管方案</h2>
+  {% set a = latest.payload.assignments %}
+  <table class="plan">
+    <thead>
+      <tr>
+        <th>声部</th><th>频率比</th><th>目标 Hz</th><th>分配管</th><th>实测长 / 基频</th>
+        <th>截量 mm</th><th>截后长 mm</th><th>截后频率 Hz</th><th>偏差 Hz</th><th>锁定</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for row in a %}
+      <tr class="{{ 'locked' if row.locked else '' }}">
+        <td>{{ row.position }}</td>
+        <td>{{ row.voice_ratio }}</td>
+        <td>{{ '%.2f'|format(row.target_hz) }}</td>
+        <td>{{ row.tube_code }}</td>
+        <td>{{ row.measured_length }} mm / {{ '%.2f'|format(row.measured_freq) }} Hz</td>
+        <td class="cut">{{ row.cut_mm }}</td>
+        <td>{{ row.final_length }}</td>
+        <td>{{ '%.2f'|format(row.final_freq) }}</td>
+        <td>{{ '%+.2f'|format(row.delta_hz) }}</td>
+        <td>{{ '冻结' if row.locked else '可截' }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr><td colspan="5">总截量</td><td class="cut">{{ latest.total_cut }}</td><td colspan="4">mm</td></tr>
+    </tfoot>
+  </table>
+  <p class="hint">基准管 {{ latest.base_tube }} 不截短；锁定管截量为 0。</p>
+</section>
+{% endif %}
+
+<section class="panel">
+  <h2>本页锁定</h2>
+  {% if page_data.locks %}
+    <ul class="lock-list">
+      {% for pos, lk in page_data.locks.items() %}
+        <li>声部 <b>{{ pos }}</b> ↔ 管 <b>{{ lk.tube_code }}</b>
+          （锁定时 {{ lk.locked_len }} mm / {{ '%.2f'|format(lk.locked_freq) }} Hz）</li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p class="hint">本页尚未锁定。锁定的管不得再截，也不能换到别的声部；各声部至多锁一根。</p>
+  {% endif %}
+</section>
+
+<script>
+  document.getElementById('preview-btn').addEventListener('click', async function () {
+    var form = this.closest('form');
+    var out = document.getElementById('preview-out');
+    out.hidden = false;
+    out.className = 'banner';
+    out.textContent = '试算中…';
+    try {
+      var res = await fetch('{{ url_for("main.preview", page=page) }}', {
+        method: 'POST',
+        body: new FormData(form),
+      });
+      var data = await res.json();
+      if (data.error) {
+        out.className = 'banner error';
+        out.textContent = data.error;
+      } else if (!data.ok) {
+        out.className = 'banner warn';
+        out.textContent = data.message || '无解';
+      } else {
+        var lines = ['基准管 ' + data.base_tube + '，总截量 ' + data.total_cut + ' mm'];
+        data.assignments.forEach(function (a) {
+          lines.push(a.position + ' ← ' + a.tube_code + '，截 ' + a.cut_mm + ' mm → ' +
+            a.final_freq.toFixed(2) + ' Hz（偏差 ' + a.delta_hz.toFixed(2) + '）');
+        });
+        out.className = 'banner ok';
+        out.textContent = lines.join('；');
+      }
+    } catch (err) {
+      out.className = 'banner error';
+      out.textContent = '试算失败：' + err;
+    }
+  });
+</script>
+{% endblock %}

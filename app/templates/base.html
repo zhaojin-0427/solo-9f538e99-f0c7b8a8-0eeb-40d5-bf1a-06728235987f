@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}风铃工坊 · 调音{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <span class="brand">风铃工坊 · 调音台</span>
+    <nav>
+      {% for p in pages %}
+        <a href="{{ url_for('main.bench', page=p) }}"
+           class="{{ 'active' if p == page else '' }}">{{ page_labels[p] }}</a>
+      {% endfor %}
+      <a href="{{ url_for('main.suggestions') }}">两页对照</a>
+    </nav>
+  </header>
+  <main>
+    {% if error %}<div class="banner error">{{ error }}</div>{% endif %}
+    {% block content %}{% endblock %}
+  </main>
+  <footer>截后频率 = 实测基频 ×（原长 / 截后长）²；截量取整毫米。</footer>
+</body>
+</html>

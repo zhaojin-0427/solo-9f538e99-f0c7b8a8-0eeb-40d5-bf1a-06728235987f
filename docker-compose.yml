@@ -1,0 +1,14 @@
+services:
+  windchime:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      WINDCHIME_DB: /data/windchime.sqlite3
+      WINDCHIME_SECRET: ${WINDCHIME_SECRET:-demo-only-change-me}
+    volumes:
+      - windchime-data:/data
+    restart: unless-stopped
+
+volumes:
+  windchime-data:
