@@ -73,9 +73,12 @@ CREATE INDEX IF NOT EXISTS idx_run_page ON run(page, id);
 
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(current_app.config["DATABASE"])
+        g.db = sqlite3.connect(current_app.config["DATABASE"], timeout=5.0)
         g.db.row_factory = sqlite3.Row
         g.db.execute("PRAGMA foreign_keys = ON")
+        # Two bench windows may write at once; wait for the other writer's
+        # lock instead of failing instantly with "database is locked".
+        g.db.execute("PRAGMA busy_timeout = 5000")
     return g.db
 
 
@@ -187,6 +190,53 @@ def save_measurements(page, tubes, voices, base_tube=None):
             )
 
 
+def save_measurements_with_lock(
+    page, tubes, voices, base_tube, position, tube_code, locked_len, locked_freq
+):
+    """Replace tubes/voices and insert the new lock in one transaction.
+
+    A lock submit must book the whole group (tube table, voice table, base
+    tube and the new lock) atomically: if another window won the lock first,
+    the UNIQUE constraint rolls the whole transaction back, so the rejected
+    form neither rewrites the ledger nor touches the archived suggestion.
+    Raises ValueError on a duplicate voice/tube lock.
+    """
+    db = get_db()
+    try:
+        with db:
+            db.execute("DELETE FROM tube WHERE page = ?", (page,))
+            db.execute("DELETE FROM voice WHERE page = ?", (page,))
+            db.executemany(
+                "INSERT INTO tube (page, code, length_mm, freq_hz, cut_max_mm) "
+                "VALUES (?,?,?,?,?)",
+                [
+                    (page, t["code"], t["length_mm"], t["freq_hz"], int(t["cut_max_mm"]))
+                    for t in tubes
+                ],
+            )
+            db.executemany(
+                "INSERT INTO voice (page, position, ratio, tol_hz, tube_code) "
+                "VALUES (?,?,?,?,?)",
+                [
+                    (page, v["position"], v["ratio"], v["tol_hz"], None)
+                    for v in voices
+                ],
+            )
+            if base_tube:
+                db.execute(
+                    "INSERT INTO bench (page, base_tube) VALUES (?, ?) "
+                    "ON CONFLICT(page) DO UPDATE SET base_tube = excluded.base_tube",
+                    (page, base_tube),
+                )
+            db.execute(
+                "INSERT INTO lock (page, position, tube_code, locked_len, locked_freq) "
+                "VALUES (?,?,?,?,?)",
+                (page, position, tube_code, locked_len, locked_freq),
+            )
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("该声部已有锁定，或该管已锁在别的声部") from exc
+
+
 def set_assignments(page, assignments):
     """Record a voice -> tube plan; pass None assignments to withdraw it."""
     db = get_db()
@@ -198,20 +248,6 @@ def set_assignments(page, assignments):
                     "UPDATE voice SET tube_code = ? WHERE page = ? AND position = ?",
                     (a["tube_code"], page, a["position"]),
                 )
-
-
-def add_lock(page, position, tube_code, length_mm, freq_hz):
-    """Insert a lock; raises ValueError on duplicate voice/tube locks."""
-    db = get_db()
-    try:
-        with db:
-            db.execute(
-                "INSERT INTO lock (page, position, tube_code, locked_len, locked_freq) "
-                "VALUES (?,?,?,?,?)",
-                (page, position, tube_code, length_mm, freq_hz),
-            )
-    except sqlite3.IntegrityError as exc:
-        raise ValueError("该声部已有锁定，或该管已锁在别的声部") from exc
 
 
 def remove_lock(page, position):
@@ -233,14 +269,22 @@ def reset_page(page):
         db.execute("DELETE FROM bench WHERE page = ?", (page,))
 
 
-def save_suggestion(page, solution):
-    """Archive one solve attempt; `payload` holds the full plan."""
+def save_suggestion(page, solution, snapshot=None):
+    """Archive one solve attempt; `payload` holds the full plan.
+
+    `snapshot` is the input the plan was solved against (tubes, voices, base
+    tube and the locks in force); later lock/unlock actions compare it with
+    the current ledger to decide whether an archived plan can be carried over
+    unchanged.
+    """
     db = get_db()
     created = datetime.now(timezone.utc).isoformat(timespec="seconds")
     payload = {
         "assignments": solution.assignments if solution.ok else [],
         "message": solution.message,
     }
+    if snapshot is not None:
+        payload["snapshot"] = snapshot
     with db:
         db.execute(
             "INSERT INTO run (page, created, ok, message, base_tube, total_cut, payload) "

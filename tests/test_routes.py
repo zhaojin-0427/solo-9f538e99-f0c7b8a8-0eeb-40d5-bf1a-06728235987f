@@ -226,6 +226,32 @@ def test_preview_does_not_persist(client):
     assert data["voices"][1]["ratio"] == 1.02
 
 
+def test_preview_respects_booked_locks_when_tolerance_changes(client):
+    # T2 sounds 512 Hz; S2 targets 510 Hz, so it needs a 2 Hz tolerance.
+    form = two_tube_form(t2_freq="512", tol="3")
+    post_solve(client, "A", form)
+    assert _lock(client, form, 1, "T2").status_code == 303
+    # Tightening S2 below the 2 Hz gap makes the uncut, locked T2 infeasible;
+    # the preview must report that too, not silently ignore the lock.
+    tight = two_tube_form(t2_freq="512", tol="0.1")
+    body = client.post("/bench/A/preview", data=tight).get_json()
+    assert body["ok"] is False
+    assert "锁定管 T2" in (body.get("message") or body.get("error") or "")
+    # Preview never writes: the archived good suggestion remains on record.
+    data = client.get("/api/pages/A").get_json()["data"]
+    assert data["latest"]["ok"] is True
+
+
+def test_preview_flags_stale_lock_when_locked_voice_renamed(client):
+    post_solve(client, "A", two_tube_form())
+    assert _lock(client, two_tube_form(), 1, "T2").status_code == 303
+    form = two_tube_form()
+    form["voice_pos1"] = "R2"
+    body = client.post("/bench/A/preview", data=form).get_json()
+    assert body["ok"] is False
+    assert "S2" in body["message"]
+
+
 def test_reset_wipes_only_that_page(client):
     post_solve(client, "A", two_tube_form())
     form_b = two_tube_form()
@@ -296,3 +322,263 @@ def test_validation_error_echoes_typed_values(client):
     html = r.get_data(as_text=True)
     assert 'value="abc"' in html
     assert "需为数字" in html
+
+
+# ---------------------------------------------------------------- lock fixes
+
+def _plan_by_position(data):
+    return {a["position"]: a for a in data["latest"]["payload"]["assignments"]}
+
+
+def _lock(client, form, index, tube):
+    form = dict(form)
+    form[f"voice_lock{index}"] = tube
+    form["action"] = f"lock:{index}"
+    return client.post("/bench/A/action", data=form, follow_redirects=False)
+
+
+def three_tube_form():
+    """Three tubes, three voices; tolerances wide enough that every tube fits
+    its natural voice at cut 0."""
+    form = {}
+    for i, (code, freq) in enumerate([("T1", "500"), ("T2", "510"), ("T3", "520")]):
+        form[f"tube_code{i}"] = code
+        form[f"tube_len{i}"] = "400"
+        form[f"tube_freq{i}"] = freq
+        form[f"tube_cut{i}"] = "30"
+    for i, (pos, ratio) in enumerate([("S1", "1.0"), ("S2", "1.02"), ("S3", "1.04")]):
+        form[f"voice_pos{i}"] = pos
+        form[f"voice_ratio{i}"] = ratio
+        form[f"voice_tol{i}"] = "30"
+        form[f"voice_lock{i}"] = "none"
+    form["base_tube"] = "T1"
+    return form
+
+
+def test_zero_cut_lock_carries_over_previous_plan_and_marks_frozen(client):
+    # The old plan assigns T2 -> S2 at cut 0 but the row reads "可截".
+    post_solve(client, "A", two_tube_form())
+    before = client.get("/api/pages/A").get_json()["data"]
+    s2 = _plan_by_position(before)["S2"]
+    assert s2["tube_code"] == "T2" and s2["cut_mm"] == 0 and s2["locked"] is False
+
+    r = _lock(client, two_tube_form(), 1, "T2")
+    assert r.status_code == 303
+    data = client.get("/api/pages/A").get_json()["data"]
+    assert data["latest"]["ok"] is True
+    plan = _plan_by_position(data)
+    # Same plan, but the newly locked row is now frozen.
+    assert plan["S2"]["tube_code"] == "T2"
+    assert plan["S2"]["cut_mm"] == 0
+    assert plan["S2"]["locked"] is True
+    assert plan["S1"]["locked"] is False
+    assert data["latest"]["total_cut"] == before["latest"]["total_cut"]
+    assert data["latest"]["base_tube"] == "T1"
+    assert "沿用原方案" in data["latest"]["message"]
+    # The voice table keeps its assignments instead of losing them.
+    voice_map = {v["position"]: v["tube_code"] for v in data["voices"]}
+    assert voice_map == {"S1": "T1", "S2": "T2"}
+    html = client.get("/bench/A").get_data(as_text=True)
+    assert "冻结" in html and "可截" in html
+
+
+def test_lock_keeps_voice_assignments_in_ledger(client):
+    post_solve(client, "A", two_tube_form())
+    assert _lock(client, two_tube_form(), 1, "T2").status_code == 303
+    data = client.get("/api/pages/A").get_json()["data"]
+    assert [v["tube_code"] for v in data["voices"]] == ["T1", "T2"]
+
+
+def test_lock_recomputes_when_old_plan_cannot_be_carried_over(client):
+    post_solve(client, "A", three_tube_form())
+    # Lock T3 onto S2 while the archived plan had T3 on S3: no carry-over.
+    r = _lock(client, three_tube_form(), 1, "T3")
+    assert r.status_code == 303
+    data = client.get("/api/pages/A").get_json()["data"]
+    assert data["latest"]["ok"] is True
+    plan = _plan_by_position(data)
+    assert plan["S2"]["tube_code"] == "T3" and plan["S2"]["locked"] is True
+    assert plan["S2"]["cut_mm"] == 0
+    voice_map = {v["position"]: v["tube_code"] for v in data["voices"]}
+    assert voice_map["S2"] == "T3"
+    assert len(set(voice_map.values())) == 3
+
+
+def test_lock_then_genuinely_infeasible_withdraws_advice_and_assignments(client):
+    post_solve(client, "A", three_tube_form())
+    assert _lock(client, three_tube_form(), 1, "T3").status_code == 303
+    # Tighten S2 tolerance: T3 at 520 Hz cannot reach target 510 uncut.
+    form = three_tube_form()
+    form["voice_tol1"] = "1"
+    assert post_solve(client, "A", form).status_code == 303
+    data = client.get("/api/pages/A").get_json()["data"]
+    assert data["latest"]["ok"] is False
+    assert data["latest"]["payload"]["assignments"] == []
+    assert all(v["tube_code"] is None for v in data["voices"])
+    # Measurements and the lock itself are retained.
+    assert data["locks"]["S2"]["tube_code"] == "T3"
+    assert [t["code"] for t in data["tubes"]] == ["T1", "T2", "T3"]
+    html = client.get("/bench/A").get_data(as_text=True)
+    assert "已撤下原截管建议" in html and "截管方案" not in html
+    sugg = client.get("/suggestions").get_data(as_text=True)
+    assert "未能配齐" in sugg and 'class="plan' not in sugg
+
+
+def test_lock_books_even_when_group_is_incomplete_and_withdraws_advice(client):
+    post_solve(client, "A", three_tube_form())
+    form = three_tube_form()
+    for key in ("tube_code2", "tube_len2", "tube_freq2", "tube_cut2"):
+        form[key] = ""  # two tubes, three voices: not solve-ready yet
+    r = _lock(client, form, 1, "T2")
+    assert r.status_code == 303
+    data = client.get("/api/pages/A").get_json()["data"]
+    assert [t["code"] for t in data["tubes"]] == ["T1", "T2"]
+    assert [v["position"] for v in data["voices"]] == ["S1", "S2", "S3"]
+    assert data["locks"]["S2"]["tube_code"] == "T2"
+    assert data["latest"]["ok"] is False
+    assert data["latest"]["payload"]["assignments"] == []
+    assert all(v["tube_code"] is None for v in data["voices"])
+    # Completing the group and re-planning produces a fresh valid plan.
+    full = three_tube_form()
+    full["voice_lock1"] = "T2"
+    post_solve(client, "A", full)
+    data = client.get("/api/pages/A").get_json()["data"]
+    assert data["latest"]["ok"] is True
+    assert _plan_by_position(data)["S2"]["tube_code"] == "T2"
+
+
+def test_losing_lock_race_changes_nothing_and_echoes_submitted_form(client):
+    post_solve(client, "A", two_tube_form())
+    # Window 1 wins S2 -> T2.
+    assert _lock(client, two_tube_form(), 1, "T2").status_code == 303
+    # Window 2 loses: same voice, other tube, plus a tampered measurement.
+    loser = two_tube_form()
+    loser["voice_lock1"] = "T1"
+    loser["action"] = "lock:1"
+    loser["tube_freq1"] = "513"
+    r = client.post("/bench/A/action", data=loser)
+    assert r.status_code == 409
+    html = r.get_data(as_text=True)
+    assert 'name="tube_freq1" value="513"' in html  # typed values echoed back
+    data = client.get("/api/pages/A").get_json()["data"]
+    # Ledger, lock and suggestion all stay at the winner's state.
+    assert data["locks"]["S2"]["tube_code"] == "T2"
+    assert next(t for t in data["tubes"] if t["code"] == "T2")["freq_hz"] == 510.0
+    assert [v["tube_code"] for v in data["voices"]] == ["T1", "T2"]
+    assert data["latest"]["ok"] is True
+
+
+def test_same_tube_race_books_one_lock_and_keeps_ledger_clean(client):
+    post_solve(client, "A", two_tube_form())
+    # First window locks T2 onto S2; the second tries T2 onto S1 and loses.
+    assert _lock(client, two_tube_form(), 1, "T2").status_code == 303
+    r = _lock(client, two_tube_form(), 0, "T2")
+    assert r.status_code == 409
+    data = client.get("/api/pages/A").get_json()["data"]
+    assert list(data["locks"]) == ["S2"]
+    assert data["locks"]["S2"]["tube_code"] == "T2"
+    assert [t["code"] for t in data["tubes"]] == ["T1", "T2"]
+
+
+def test_concurrent_lock_requests_leave_exactly_one_lock(app):
+    import threading
+
+    client = app.test_client()
+    form = three_tube_form()
+    post_solve(client, "A", form)
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def contend(tube):
+        with app.test_client() as c:
+            data = three_tube_form()
+            data["voice_lock1"] = tube
+            data["action"] = "lock:1"
+            barrier.wait()
+            outcomes.append(c.post("/bench/A/action", data=data).status_code)
+
+    # Both T2 and T3 are feasible on S2; only the conflict decides the winner.
+    t1 = threading.Thread(target=contend, args=("T2",))
+    t2 = threading.Thread(target=contend, args=("T3",))
+    t1.start(); t2.start(); t1.join(); t2.join()
+    assert sorted(outcomes) == [303, 409]
+    data = client.get("/api/pages/A").get_json()["data"]
+    assert list(data["locks"]) == ["S2"]
+    assert len(data["tubes"]) == 3
+    assert data["latest"]["ok"] is True
+
+
+def test_unlock_replans_and_keeps_views_consistent(client):
+    post_solve(client, "A", two_tube_form())
+    assert _lock(client, two_tube_form(), 1, "T2").status_code == 303
+    form = two_tube_form()
+    form["action"] = "unlock:1"
+    r = client.post("/bench/A/action", data=form, follow_redirects=False)
+    assert r.status_code == 303
+    data = client.get("/api/pages/A").get_json()["data"]
+    assert data["locks"] == {}
+    assert data["latest"]["ok"] is True
+    plan = _plan_by_position(data)
+    assert all(row["locked"] is False for row in plan.values())
+    voice_map = {v["position"]: v["tube_code"] for v in data["voices"]}
+    for row in plan.values():
+        assert voice_map[row["position"]] == row["tube_code"]
+    html = client.get("/bench/A").get_data(as_text=True)
+    assert "冻结" not in html
+
+
+def test_unlock_works_with_malformed_entry_form(client):
+    post_solve(client, "A", two_tube_form())
+    assert _lock(client, two_tube_form(), 1, "T2").status_code == 303
+    # The craftsman leaves the tube table in an unparseable half-filled state;
+    # unlocking must still succeed as a recovery action.
+    bad = two_tube_form()
+    bad["tube_freq1"] = ""  # row present but incomplete -> parse error on lock/solve
+    bad["action"] = "unlock:1"
+    r = client.post("/bench/A/action", data=bad, follow_redirects=False)
+    assert r.status_code == 303
+    data = client.get("/api/pages/A").get_json()["data"]
+    assert data["locks"] == {}
+
+
+def test_infeasible_lock_on_complete_page_is_rejected_before_booking(client):
+    post_solve(client, "A", three_tube_form())
+    # S2 target is 510 Hz; T3 sounds 520 and a locked tube cannot be cut.
+    form = three_tube_form()
+    form["voice_tol1"] = "1"
+    r = _lock(client, form, 1, "T3")
+    assert r.status_code == 400
+    html = r.get_data(as_text=True)
+    assert "锁定失败" in html and "锁定管 T3" in html
+    data = client.get("/api/pages/A").get_json()["data"]
+    assert data["locks"] == {}  # nothing booked
+    # Previous good suggestion is untouched by the rejected submit.
+    assert data["latest"]["ok"] is True
+    assert [v["tube_code"] for v in data["voices"]]
+
+
+def test_incomplete_group_skips_feasibility_gate_and_still_locks(client):
+    post_solve(client, "A", three_tube_form())
+    form = three_tube_form()
+    for key in ("tube_code2", "tube_len2", "tube_freq2", "tube_cut2"):
+        form[key] = ""  # two tubes, three voices: not solve-ready
+    # Even a pair that would look impossible on the full page is allowed here.
+    r = _lock(client, form, 1, "T2")
+    assert r.status_code == 303
+    data = client.get("/api/pages/A").get_json()["data"]
+    assert data["locks"]["S2"]["tube_code"] == "T2"
+
+
+def test_suggestions_and_api_match_ledger_after_carry_over(client):
+    post_solve(client, "A", two_tube_form())
+    assert _lock(client, two_tube_form(), 1, "T2").status_code == 303
+    data = client.get("/api/pages/A").get_json()["data"]
+    html = client.get("/suggestions").get_data(as_text=True)
+    for row in data["latest"]["payload"]["assignments"]:
+        assert row["tube_code"] in html
+    assert str(data["latest"]["total_cut"]) in html
+    # Base tube, locks and plan all agree across the API and the bench page.
+    bench = client.get("/bench/A").get_data(as_text=True)
+    assert data["base_tube"] == data["latest"]["base_tube"] == "T1"
+    assert f'value="T1" selected' in bench
+    assert data["locks"]["S2"]["tube_code"] == "T2"
